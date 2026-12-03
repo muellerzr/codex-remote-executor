@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+state=$(cd -- "$(dirname -- "$0")" && pwd)
+docker run -d --name codex-routing-vm --network host --user "$(id -u):$(id -g)" --group-add "$(getent group kvm | cut -d: -f3)" --device /dev/kvm \
+  --mount "type=bind,src=$state,dst=/state" --workdir /state local/codex-routing-qemu:bookworm \
+  qemu-system-x86_64 -name codex-cua-enrollment -machine q35,accel=kvm -cpu host -smp 4 -m 4096 \
+  -drive file=worker.qcow2,format=qcow2,if=none,id=os_disk -device virtio-blk-pci,drive=os_disk,bootindex=1 -drive file=seed.img,format=raw,if=virtio,readonly=on \
+  -netdev user,id=net,hostfwd=tcp:127.0.0.1:39422-:22,hostfwd=tcp:127.0.0.1:39425-:8765,hostfwd=tcp:127.0.0.1:39426-:3211 \
+  -object secret,id=browser_key,file=/state/browser-disks/profile.key \
+  -blockdev driver=qcow2,node-name=browser_profile,file.driver=file,file.filename=/state/browser-disks/enrollment.qcow2,encrypt.format=luks,encrypt.key-secret=browser_key \
+  -device virtio-blk-pci,drive=browser_profile,serial=CODEx-BROWSER \
+  -device virtio-net-pci,netdev=net -display none -serial file:serial.log \
+  -qmp unix:/state/qmp.sock,server=on,wait=off

@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
+state="$HOME/.local/state/codex-vm-routing"
+scratch="$HOME/codex-vm-routing-scratch"
+guest="$state/guest-ssh"
+package=${CODEX_STANDALONE_PACKAGE:-"$HOME/.codex/packages/standalone/current"}
+[[ "$scratch" =~ ^/[A-Za-z0-9_/-]+$ ]]
+test -x "$package/bin/codex"
+umask 077
+
+host_key=$(ssh -T -o BatchMode=yes computer-b \
+    'awk "/BEGIN SSH HOST KEY KEYS/{show=1} show && /^ssh-ed25519 / { print \$1,\$2; exit }" "$HOME/.local/state/codex-vm-routing/serial.log"' </dev/null)
+[[ "$host_key" == 'ssh-ed25519 '* ]]
+if [[ ! -e "$state/guest-known-hosts" ]]; then
+    printf '[127.0.0.1]:39422 %s\n' "$host_key" > "$state/guest-known-hosts"
+fi
+
+bundle=$(mktemp -d)
+trap 'rm -rf -- "$bundle"' EXIT
+cp -R -- "$repo/guest/." "$bundle/"
+for unit in "$bundle"/systemd/*.service; do
+    sed -i "s|@COMPUTER_A_SCRATCH@|$scratch|g" "$unit"
+done
+install -m 600 "$state/scratch-sftp" "$state/guest-sftp-known-hosts" "$bundle/"
+tar -C "$bundle" -cf - . | "$guest" 'umask 077; mkdir -p ~/.local/state/codex-guest-setup; tar -xf - -C ~/.local/state/codex-guest-setup'
+tar -C "$package" -cf - bin codex-path codex-resources/bwrap codex-package.json \
+  | "$guest" 'mkdir -p ~/.local/opt/codex; tar -xf - -C ~/.local/opt/codex'
+
+"$guest" 'bash -se' <<'GUEST'
+set -o pipefail
+bundle=$HOME/.local/state/codex-guest-setup
+disk=/dev/disk/by-id/virtio-CODEx-BROWSER
+mount_dir=/var/lib/codex-routing-browser
+[[ "$(lsblk -dn -o SERIAL "$disk")" == CODEx-BROWSER ]]
+if ! sudo blkid -s TYPE -o value "$disk" | grep -q .; then
+    sudo mkfs.ext4 -q -L CODEx-BROWSER "$disk"
+fi
+sudo install -d -m 700 "$mount_dir"
+if ! grep -Fq "$mount_dir" /etc/fstab; then
+    printf '%s %s ext4 defaults,nosuid,nodev,nofail,x-systemd.device-timeout=10s 0 2\n' "$disk" "$mount_dir" |
+        sudo tee -a /etc/fstab >/dev/null
+fi
+sudo systemctl daemon-reload
+mountpoint -q "$mount_dir" || sudo mount "$mount_dir"
+sudo chown cua:cua "$mount_dir"
+install -d -m 700 "$mount_dir/chromium" "$HOME/.config/codex-vm-routing" "$HOME/.local/libexec" \
+    "$HOME/.local/opt/remote-browser-mcp" "$HOME/.local/state/remote-browser-mcp"
+install -m 600 "$bundle/scratch-sftp" "$bundle/guest-sftp-known-hosts" "$HOME/.config/codex-vm-routing/"
+rm -f -- "$bundle/scratch-sftp"
+install -m 600 "$bundle/libexec/check-chatgpt-session.cjs" "$HOME/.local/libexec/"
+install -m 600 "$bundle/browser-mcp/package.json" "$bundle/browser-mcp/package-lock.json" "$HOME/.local/opt/remote-browser-mcp/"
+npm ci --prefix "$HOME/.local/opt/remote-browser-mcp" --no-audit --no-fund
+
+sudo install -D -m 644 "$bundle/chromium/chatgpt-extension.json" /etc/chromium/policies/managed/codex-routing-extension.json
+sudo install -m 644 "$bundle"/systemd/*.service /etc/systemd/system/
+sudo install -D -m 644 "$bundle/systemd/codex-routing-browser.service.d/profile-disk.conf" /etc/systemd/system/codex-routing-browser.service.d/profile-disk.conf
+sudo systemctl daemon-reload
+sudo systemctl enable codex-routing-scratch codex-routing-executor codex-routing-browser
+sudo systemctl start codex-routing-scratch
+scratch=$(systemctl show codex-routing-executor -p WorkingDirectory --value)
+for _ in {1..10}; do
+    if mountpoint -q "$scratch"; then break; fi
+    sleep 1
+done
+mountpoint -q "$scratch"
+sudo systemctl start codex-routing-executor codex-routing-browser
+curl --fail --silent --retry 5 --retry-connrefused http://127.0.0.1:9222/json/version >/dev/null
+GUEST

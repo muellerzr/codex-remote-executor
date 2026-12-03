@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+public_key=${1:?usage: computer-b/setup ADMIN_PUBLIC_KEY COMPUTER_A_SCRATCH}
+scratch=${2:?usage: computer-b/setup ADMIN_PUBLIC_KEY COMPUTER_A_SCRATCH}
+state="$HOME/.local/state/codex-vm-routing"
+[[ "$scratch" =~ ^/[A-Za-z0-9_/-]+$ ]]
+test -c /dev/kvm
+key=$(awk 'NR == 1 && $1=="ssh-ed25519" && $2~/^[A-Za-z0-9+\/=]+$/ {print $1 " " $2}' "$public_key")
+[[ -n "$key" ]]
+umask 077
+install -d -m 700 "$state/browser-disks"
+install -m 700 "$here"/bin/* "$state/"
+cd "$state"
+
+qemu_image=local/codex-routing-qemu:bookworm
+base_image=ghcr.io/trycua/linux@sha256:a6c9e3efc03fd3131f530fb2021addbe907958b0f9c5bb8b155fe365d491b253
+docker build -t "$qemu_image" -f "$here/config/Dockerfile.qemu" "$here/config"
+qemu() {
+    docker run --rm --user "$(id -u):$(id -g)" -v "$state:/state" -w /state "$qemu_image" "$@"
+}
+if [[ ! -e cua-base.qcow2 ]]; then
+    docker pull --platform linux/amd64 "$base_image"
+    image_container=$(docker create --platform linux/amd64 "$base_image" /unused)
+    trap 'docker rm "$image_container" >/dev/null' EXIT
+    docker cp "$image_container:/disk/disk.img" cua-base.qcow2
+    chmod 400 cua-base.qcow2
+fi
+if [[ ! -e seed.img ]]; then
+    sed -e "s|ADMIN_PUBLIC_KEY|$key|" -e "s|@COMPUTER_A_SCRATCH@|$scratch|g" "$here/config/cloud-init.yaml" > user-data
+    printf '%s\n' 'instance-id: codex-cua-enrollment' 'local-hostname: codex-cua-enrollment' > meta-data
+    qemu cloud-localds seed.img user-data meta-data
+fi
+if [[ ! -e worker.qcow2 ]]; then
+    qemu qemu-img create -f qcow2 -F qcow2 -b cua-base.qcow2 worker.qcow2
+fi
+if [[ ! -e browser-disks/profile.key ]]; then
+    openssl rand -hex 32 | tr -d '\n' > browser-disks/profile.key
+fi
+if [[ ! -e browser-disks/enrollment.qcow2 ]]; then
+    qemu qemu-img create --object secret,id=browser_key,file=/state/browser-disks/profile.key \
+      -f qcow2 -o encrypt.format=luks,encrypt.key-secret=browser_key browser-disks/enrollment.qcow2 8G
+fi
+if docker inspect codex-routing-vm >/dev/null 2>&1; then
+    docker start codex-routing-vm >/dev/null
+else
+    "$state/start-enrollment"
+fi

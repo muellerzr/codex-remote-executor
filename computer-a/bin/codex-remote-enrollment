@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Keep the session on Computer A and select the guest as Codex's executor.
+export CODEX_REMOTE_ROUTE_ID=enrollment
+export CODEX_EXEC_SERVER_URL=ws://127.0.0.1:39425
+exec "$HOME/.local/state/codex-vm-routing/run-remote-codex" "$@"

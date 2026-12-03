@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+guest="$HOME/.local/state/codex-vm-routing/guest-ssh"
+ticket=$("$guest" 'cat /run/cua/env-token')
+[[ "$ticket" =~ ^[a-f0-9]{64}$ ]] || { printf '%s\n' 'Could not read the guest viewer ticket.' >&2; exit 1; }
+printf 'Open this private URL in your browser, and keep this SSH session open:\nhttp://127.0.0.1:39426/viewer/#ticket=%s\n' "$ticket"
+exec sleep infinity

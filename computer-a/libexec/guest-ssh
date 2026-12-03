@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+state=$(cd -- "$(dirname -- "$0")" && pwd)
+exec ssh -T -p 39422 -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile="$state/guest-known-hosts" -o IdentityFile="$state/admin" \
+  -o IdentitiesOnly=yes cua@127.0.0.1 "$@"

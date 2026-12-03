@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+guest="$HOME/.local/state/codex-vm-routing/guest-ssh"
+generation=${1:-chatgpt-$(date -u +%Y%m%dT%H%M%SZ)}
+[[ "$generation" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$ ]]
+"$guest" 'node ~/.local/libexec/check-chatgpt-session.cjs --open' </dev/null
+"$guest" 'bash -se' <<'GUEST'
+profile=/var/lib/codex-routing-browser/chromium
+node - <<'JS'
+const os = require('node:os');
+const { chromium } = require(os.homedir() + '/.local/opt/remote-browser-mcp/node_modules/playwright');
+(async () => {
+  const browser = await chromium.connectOverCDP('http://127.0.0.1:9222', { timeout: 5000 });
+  const cdp = await browser.newBrowserCDPSession();
+  try {
+    await cdp.send('Browser.close');
+  } catch (error) {
+    if (!/closed/i.test(String(error))) throw error;
+  }
+  process.exit(0);
+})().catch(error => { console.error(error.message); process.exit(1); });
+JS
+sudo systemctl stop codex-routing-browser
+mountpoint -q /var/lib/codex-routing-browser
+for item in SingletonLock SingletonCookie SingletonSocket; do
+    if [[ -L "$profile/$item" ]]; then unlink "$profile/$item"; fi
+done
+sync
+sudo systemctl poweroff
+GUEST
+ssh -T -o BatchMode=yes computer-b "\$HOME/.local/state/codex-vm-routing/publish-browser-enrollment $generation" </dev/null

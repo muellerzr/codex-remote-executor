@@ -1,0 +1,14 @@
+#cloud-config
+hostname: codex-cua-enrollment
+manage_etc_hosts: true
+ssh_pwauth: false
+users:
+  - name: cua
+    ssh_authorized_keys:
+      - ADMIN_PUBLIC_KEY
+package_update: true
+packages:
+  - sshfs
+  - xdotool
+runcmd:
+  - [ install, -d, -o, cua, -g, cua, -m, '0700', @COMPUTER_A_SCRATCH@ ]

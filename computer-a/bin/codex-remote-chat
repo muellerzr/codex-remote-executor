@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+chat_id=${1:?usage: codex-remote-chat CHAT_ID [--profile PROFILE] [exec PROMPT]}
+shift
+[[ "$chat_id" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$ ]]
+state="$HOME/.local/state/codex-vm-routing"
+computer_b=computer-b
+launch_result=$(ssh -T -o BatchMode=yes "$computer_b" \
+    "\$HOME/.local/state/codex-vm-routing/start-signed-in-worker $chat_id" </dev/null)
+port_base=$(sed -n 's/^PORT_BASE=//p' <<< "$launch_result")
+[[ "$port_base" =~ ^[0-9]{4,5}$ ]]
+executor_port=$((port_base+1))
+
+for ((attempt=0; attempt<35; attempt++)); do
+    if "$state/worker-ssh" "$chat_id" "$port_base" \
+        'systemctl is-active --quiet codex-routing-executor && curl -fsS http://127.0.0.1:9222/json/version >/dev/null' </dev/null 2>/dev/null; then
+        break
+    fi
+    sleep 1
+done
+if ((attempt == 35)); then
+    printf '%s\n' "Worker $chat_id did not start its browser and executor." >&2
+    exit 1
+fi
+
+control=$(printf '%s' "$chat_id" | sha256sum | cut -c1-16)
+socket="$state/worker-tunnel-$control.sock"
+port_record="$state/worker-tunnel-$control.port"
+local_port=$(
+    exec 9>"$state/worker-tunnel-$control.lock"
+    umask 077
+    flock 9
+    if ssh -S "$socket" -O check "$computer_b" >/dev/null 2>&1; then
+        # Tunnels created before the port record used the guest forwarding port.
+        if [[ -f "$port_record" ]]; then
+            cat "$port_record"
+        else
+            printf '%s\n' "$executor_port"
+        fi
+        exit 0
+    fi
+
+    # Allocate the Computer A port independently of the Computer B port.
+    for attempt in 1 2 3; do
+        candidate=$(python3 -c 'import socket
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    print(listener.getsockname()[1])')
+        if ssh -fNT -M -S "$socket" -o BatchMode=yes -o ExitOnForwardFailure=yes \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -L "127.0.0.1:$candidate:127.0.0.1:$executor_port" "$computer_b" </dev/null >/dev/null 9>&-; then
+            printf '%s\n' "$candidate" > "$port_record"
+            printf '%s\n' "$candidate"
+            exit 0
+        fi
+    done
+    exit 1
+)
+[[ "$local_port" =~ ^[0-9]{4,5}$ ]]
+
+export CODEX_REMOTE_ROUTE_ID="worker:$chat_id"
+export CODEX_EXEC_SERVER_URL="ws://127.0.0.1:$local_port"
+exec "$HOME/.local/state/codex-vm-routing/run-remote-codex" "$@"

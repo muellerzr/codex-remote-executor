@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+set -euo pipefail
+state=$(cd -- "$(dirname -- "$0")" && pwd)
+cd "$state"
+chat_id=${1:?usage: start-signed-in-worker CHAT_ID [PORT_BASE]}
+port_base=${2:-}
+[[ "$chat_id" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$ ]]
+test -f worker-system-base.qcow2
+umask 077
+dir="browser-disks/workers/$chat_id"
+name="codex-chat-$chat_id"
+qemu_image=local/codex-routing-qemu:bookworm
+
+exec 9>"$state/worker-start.lock"
+flock 9
+if [[ -z "$port_base" ]]; then
+    port_base=$(docker inspect --format '{{index .Config.Labels "codex.routing.port-base"}}' "$name" 2>/dev/null || true)
+    if [[ -z "$port_base" ]]; then
+        reserved=$(docker ps -a --filter label=codex.routing.port-base --format '{{.Label "codex.routing.port-base"}}')
+        port_base=$(python3 - "$reserved" <<'PORT'
+import socket
+import sys
+
+reserved = {int(line) for line in sys.argv[1].splitlines() if line}
+reserved_ports = {base + offset for base in reserved for offset in range(3)}
+for base in range(30000, 32400, 3):
+    group = range(base, base + 3)
+    if any(port in reserved_ports for port in group):
+        continue
+    sockets = []
+    try:
+        for port in group:
+            endpoint = socket.socket()
+            sockets.append(endpoint)
+            endpoint.bind(("127.0.0.1", port))
+    except OSError:
+        continue
+    finally:
+        for endpoint in sockets:
+            endpoint.close()
+    print(base)
+    break
+else:
+    raise SystemExit("No free ports for a Computer B guest")
+PORT
+)
+    fi
+fi
+[[ "$port_base" =~ ^[1-9][0-9]{3,4}$ && "$port_base" -ge 1024 && "$port_base" -le 65533 ]]
+ssh_port=$port_base
+executor_port=$((port_base+1))
+viewer_port=$((port_base+2))
+if docker inspect "$name" >/dev/null 2>&1; then
+    previous_ports=$(docker inspect --format '{{index .Config.Labels "codex.routing.port-base"}}' "$name")
+    if [[ "$previous_ports" != "$port_base" ]]; then
+        printf '%s\n' "Worker $chat_id is already configured with port base $previous_ports." >&2
+        exit 1
+    fi
+    if [[ $(docker inspect --format '{{.State.Running}}' "$name") != true ]]; then
+        docker start "$name" >/dev/null
+    fi
+else
+    ./browser-profile new "$chat_id"
+    if [[ ! -f "$dir/os.qcow2" ]]; then
+        docker run --rm --user "$(id -u):$(id -g)" -v "$state:/state" -w /state "$qemu_image" \
+            qemu-img create -f qcow2 -F qcow2 -b /state/worker-system-base.qcow2 "/state/$dir/os.qcow2"
+    fi
+    if [[ ! -f "$dir/cloud-init.img" ]]; then
+        short_id=$(printf '%s' "$chat_id" | sha256sum | cut -c1-12)
+        printf 'instance-id: codex-chat-%s\nlocal-hostname: codex-chat-%s\n' "$short_id" "$short_id" > "$dir/meta-data"
+        sed '/^hostname:/d; /^package_update:/d; /^packages:/,/^runcmd:/{ /^runcmd:/!d; }' user-data > "$dir/user-data"
+        docker run --rm --user "$(id -u):$(id -g)" -v "$state:/state" -w /state "$qemu_image" \
+            cloud-localds "$dir/cloud-init.img.tmp" "$dir/user-data" "$dir/meta-data"
+        mv -- "$dir/cloud-init.img.tmp" "$dir/cloud-init.img"
+    fi
+    argv_json=$(./browser-profile qemu-args "$chat_id")
+    mapfile -t disk_args < <(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1])))' "$argv_json")
+    [[ ${#disk_args[@]} -eq 6 ]]
+    docker run -d --name "$name" --label "codex.routing.port-base=$port_base" \
+      --network host --user "$(id -u):$(id -g)" --group-add "$(getent group kvm | cut -d: -f3)" --device /dev/kvm \
+      -v "$state:/state" --workdir /state "$qemu_image" \
+      qemu-system-x86_64 -name "$name" -machine q35,accel=kvm -cpu host -smp 4 -m 4096 \
+      -drive "file=$dir/os.qcow2,format=qcow2,if=none,id=os_disk" -device virtio-blk-pci,drive=os_disk,bootindex=1 \
+      -drive "file=$dir/cloud-init.img,format=raw,if=virtio,readonly=on" "${disk_args[@]}" \
+      -netdev "user,id=net,hostfwd=tcp:127.0.0.1:$ssh_port-:22,hostfwd=tcp:127.0.0.1:$executor_port-:8765,hostfwd=tcp:127.0.0.1:$viewer_port-:3211" \
+      -device virtio-net-pci,netdev=net -display none -chardev "file,id=worker_serial,path=$dir/serial.log,append=on" -serial chardev:worker_serial \
+      -qmp "unix:/state/$dir/qmp.sock,server=on,wait=off" >/dev/null
+fi
+[[ $(docker inspect --format '{{.State.Running}}' "$name") == true ]]
+printf '%s\n' "Worker $chat_id started on Computer B loopback." "SSH $ssh_port | Codex executor $executor_port | viewer $viewer_port"
+
+printf "PORT_BASE=%s\n" "$port_base"

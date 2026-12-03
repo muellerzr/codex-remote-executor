@@ -1,0 +1,4 @@
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 codex-share && useradd -u 1000 -g 1000 -M -d /scratch -s /usr/sbin/nologin codex-share \
+    && usermod -p '*' codex-share && mkdir -p /srv/share/scratch /run/sshd

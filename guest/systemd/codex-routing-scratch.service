@@ -1,0 +1,14 @@
+[Unit]
+Description=Computer A Codex routing scratch mount
+Wants=network-online.target
+After=network-online.target
+[Service]
+User=cua
+Group=cua
+UMask=0002
+ExecStart=/usr/bin/sshfs -f -p 39424 -o reconnect,ServerAliveInterval=10,ServerAliveCountMax=3,BatchMode=yes,IdentitiesOnly=yes,StrictHostKeyChecking=yes,IdentityFile=/home/cua/.config/codex-vm-routing/scratch-sftp,UserKnownHostsFile=/home/cua/.config/codex-vm-routing/guest-sftp-known-hosts codex-share@10.0.2.2:/scratch @COMPUTER_A_SCRATCH@
+ExecStop=-/usr/bin/fusermount3 -u @COMPUTER_A_SCRATCH@
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

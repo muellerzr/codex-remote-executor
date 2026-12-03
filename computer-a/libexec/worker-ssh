@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+state=$(cd -- "$(dirname -- "$0")" && pwd)
+worker=${1:?usage: worker-ssh CHAT_ID SSH_PORT COMMAND}
+port=${2:?usage: worker-ssh CHAT_ID SSH_PORT COMMAND}
+shift 2
+[[ "$worker" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$ && "$port" =~ ^[0-9]{4,5}$ ]]
+known_hosts="$state/worker-known-hosts/$worker"
+if [[ ! -s "$known_hosts" ]]; then
+    umask 077
+    install -d -m 700 "$state/worker-known-hosts"
+    host_key=$(ssh -T -o BatchMode=yes computer-b \
+      "awk '/^ssh-ed25519 / {sub(/\r$/, \"\", \$2); print \$1,\$2; exit}' \$HOME/.local/state/codex-vm-routing/browser-disks/workers/$worker/serial.log" </dev/null)
+    [[ "$host_key" == 'ssh-ed25519 '* ]]
+    staged_key=$(mktemp "$state/worker-known-hosts/key.XXXXXX")
+    trap 'rm -f -- "$staged_key"' EXIT
+    printf '%s %s\n' "worker-$worker" "$host_key" > "$staged_key"
+    mv -T -- "$staged_key" "$known_hosts"
+fi
+ssh -T -p "$port" -o BatchMode=yes -o ConnectTimeout=5 \
+    -o StrictHostKeyChecking=yes -o HostKeyAlias="worker-$worker" -o UserKnownHostsFile="$known_hosts" \
+    -o IdentityFile="$state/admin" -o IdentitiesOnly=yes \
+    -o "ProxyCommand=ssh -T -o BatchMode=yes -W 127.0.0.1:$port computer-b" \
+    cua@127.0.0.1 "$@"

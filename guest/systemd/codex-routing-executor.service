@@ -1,0 +1,16 @@
+[Unit]
+Description=Codex native execution endpoint for Computer A
+Requires=codex-routing-scratch.service
+Wants=cua-desktop.service
+After=codex-routing-scratch.service cua-desktop.service
+[Service]
+User=cua
+Group=cua
+UMask=0002
+WorkingDirectory=@COMPUTER_A_SCRATCH@
+ExecStartPre=/usr/bin/mountpoint -q @COMPUTER_A_SCRATCH@
+ExecStart=/usr/local/bin/desktop-env /home/cua/.local/opt/codex/bin/codex exec-server --listen ws://10.0.2.15:8765
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

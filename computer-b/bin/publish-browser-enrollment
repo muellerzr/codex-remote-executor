@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+state=$(cd -- "$(dirname -- "$0")" && pwd)
+cd "$state"
+generation=${1:?usage: publish-browser-enrollment GENERATION}
+[[ "$generation" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$ ]]
+umask 077
+exec 9>"$state/enrollment.lock"
+flock 9
+[[ $(timeout 45s docker wait codex-routing-vm) == 0 ]]
+docker rm codex-routing-vm >/dev/null
+staging=
+restore_enrollment() {
+    if [[ -n "$staging" ]]; then
+        rm -f -- "$staging"
+    fi
+    "$state/start-enrollment" >/dev/null
+}
+trap restore_enrollment EXIT
+if [[ ! -e worker-system-base.qcow2 ]]; then
+    staging=$(mktemp "$state/.system-template.XXXXXX")
+    qemu_image=local/codex-routing-qemu:bookworm
+    docker run --rm --user "$(id -u):$(id -g)" -v "$state:/state" -w /state "$qemu_image" \
+        qemu-img convert -f qcow2 -O qcow2 worker.qcow2 "${staging##*/}"
+    docker run --rm --user "$(id -u):$(id -g)" -v "$state:/state" -w /state "$qemu_image" \
+        qemu-img check -f qcow2 "${staging##*/}"
+    chmod 400 "$staging"
+    mv -T -- "$staging" worker-system-base.qcow2
+    staging=
+fi
+./browser-profile seal-enrollment "$generation"

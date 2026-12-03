@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+workspace="$HOME/codex-vm-routing-scratch"
+codex="$HOME/.local/bin/codex"
+remote_profile="$HOME/.codex/remote-executor.config.toml"
+
+# Accept a profile before the subcommand as well as in Codex's normal options.
+profile_args=()
+case "${1:-}" in
+    -p|--profile)
+        profile_args=("$1" "${2:?profile name is required}")
+        shift 2
+        ;;
+    -p?*|--profile=*)
+        profile_args=("$1")
+        shift
+        ;;
+esac
+
+has_profile=false
+for argument in "${profile_args[@]}" "$@"; do
+    case "$argument" in
+        --) break ;;
+        -p|-p?*|--profile|--profile=*) has_profile=true; break ;;
+    esac
+done
+
+browser_args=()
+if ! "$has_profile" && [[ ${CODEX_HOME:-"$HOME/.codex"} == "$HOME/.codex" ]]; then
+    profile_args=(--profile remote-executor)
+else
+    # Add only the pilot browser server to the profile selected by the caller.
+    settings=$(python3 - "$remote_profile" <<'PY'
+import json
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as profile:
+    browser = tomllib.load(profile)["mcp_servers"]["remote_browser"]
+
+def overrides(table, prefix):
+    for key, value in table.items():
+        path = f"{prefix}.{key}"
+        if isinstance(value, dict):
+            yield from overrides(value, path)
+        else:
+            yield f"{path}={json.dumps(value, ensure_ascii=False)}"
+
+print("\n".join(overrides(browser, "mcp_servers.remote_browser")))
+PY
+)
+    while IFS= read -r setting; do
+        browser_args+=(-c "$setting")
+    done <<< "$settings"
+fi
+
+# The single-URL setting omits Codex's local environment. A private home view
+# gives this session both environments while using the caller's original files.
+if [[ -n "${CODEX_REMOTE_ROUTE_ID:-}" ]]; then
+    caller_home=${CODEX_HOME:-"$HOME/.codex"}
+    remote_home=$(python3 - "$caller_home" <<'PYHOME'
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+os.umask(0o077)
+caller = Path(sys.argv[1]).resolve(strict=True)
+route = os.environ["CODEX_REMOTE_ROUTE_ID"]
+endpoint = os.environ["CODEX_EXEC_SERVER_URL"]
+name = hashlib.sha256(f"{caller}\n{route}".encode()).hexdigest()[:24]
+view = Path.home() / ".local/state/codex-vm-routing/codex-homes" / name
+view.mkdir(parents=True, exist_ok=True, mode=0o700)
+with (view / ".routing.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    for directory in ("sessions", "archived_sessions", "thread-writer-locks", "secrets", "mcp-oauth-locks"):
+        (caller / directory).mkdir(mode=0o700, exist_ok=True)
+    for child in caller.iterdir():
+        if child.name in ("environments.toml", ".routing.lock", ".environments.new"):
+            continue
+        alias = view / child.name
+        if not alias.exists() and not alias.is_symlink():
+            try:
+                alias.symlink_to(child, target_is_directory=child.is_dir())
+            except FileExistsError:
+                pass
+    config = 'default = "remote"\ninclude_local = true\n[[environments]]\nid = "remote"\n'
+    config += f"url = {json.dumps(endpoint)}\n"
+    staged = view / ".environments.new"
+    staged.write_text(config)
+    staged.replace(view / "environments.toml")
+print(view)
+PYHOME
+)
+    export CODEX_HOME="$remote_home"
+    export CODEX_SQLITE_HOME=${CODEX_SQLITE_HOME:-"$caller_home"}
+fi
+
+if [[ ${1:-} == exec ]]; then
+    shift
+    exec "$codex" exec "${profile_args[@]}" "${browser_args[@]}" --skip-git-repo-check \
+        -C "$workspace" --sandbox workspace-write "$@"
+fi
+exec "$codex" "${profile_args[@]}" "${browser_args[@]}" -C "$workspace" --sandbox workspace-write "$@"

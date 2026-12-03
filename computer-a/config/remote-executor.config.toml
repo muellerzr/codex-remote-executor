@@ -1,0 +1,14 @@
+developer_instructions = """
+This pilot runs on the Cua VM on Computer B. For Chrome or Chromium requests, use the remote_browser MCP tools, which control the visible guest Chromium window. When the user asks to open Chrome without naming a page, open a new blank tab on that browser.
+"""
+
+[mcp_servers.remote_browser]
+environment_id = "remote"
+command = "/usr/local/bin/node"
+cwd = "@COMPUTER_A_SCRATCH@"
+args = ["/home/cua/.local/opt/remote-browser-mcp/node_modules/@playwright/mcp/cli.js", "--cdp-endpoint", "http://127.0.0.1:9222", "--output-dir", "/home/cua/.local/state/remote-browser-mcp"]
+required = true
+startup_timeout_sec = 20
+
+[mcp_servers.remote_browser.tools.browser_tabs]
+approval_mode = "approve"

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+state="$HOME/.local/state/codex-vm-routing"
+scratch="$HOME/codex-vm-routing-scratch"
+[[ $(id -u):$(id -g) == 1000:1000 ]] || { echo "The pilot expects Computer A to use UID:GID 1000:1000." >&2; exit 1; }
+[[ "$scratch" =~ ^/[A-Za-z0-9_/-]+$ ]] || { echo "Use a home path without spaces or punctuation." >&2; exit 1; }
+ssh -T -o BatchMode=yes computer-b true </dev/null
+umask 077
+install -d -m 700 "$state" "$scratch" "$HOME/.codex" "$HOME/.local/bin"
+install -m 700 "$here"/bin/* "$HOME/.local/bin/"
+install -m 700 "$here"/libexec/* "$state/"
+sed "s|@COMPUTER_A_SCRATCH@|$scratch|g" "$here/config/remote-executor.config.toml" > "$HOME/.codex/remote-executor.config.toml"
+install -m 600 "$here/config/scratch-sshd.conf" "$state/sshd_config"
+
+for key in admin scratch-sftp sftp-host; do
+    if [[ ! -e "$state/$key" ]]; then ssh-keygen -q -t ed25519 -N '' -f "$state/$key"; fi
+done
+printf '[10.0.2.2]:39424 %s\n' "$(cut -d' ' -f1,2 "$state/sftp-host.pub")" > "$state/guest-sftp-known-hosts"
+
+docker build -t local/codex-routing-sftp:bookworm -f "$here/config/Dockerfile.sftp" "$here/config"
+if ! docker inspect codex-routing-sftp >/dev/null 2>&1; then
+    docker run -d --name codex-routing-sftp --network host --read-only --tmpfs /run/sshd:rw,nosuid,nodev,noexec,mode=0755 \
+      --mount "type=bind,src=$state/sshd_config,dst=/config/sshd_config,readonly" \
+      --mount "type=bind,src=$state/sftp-host,dst=/config/sftp-host,readonly" \
+      --mount "type=bind,src=$state/scratch-sftp.pub,dst=/config/scratch-sftp.pub,readonly" \
+      --mount "type=bind,src=$scratch,dst=/srv/share/scratch" \
+      local/codex-routing-sftp:bookworm /usr/sbin/sshd -D -e -f /config/sshd_config
+else
+    docker start codex-routing-sftp >/dev/null
+fi
+
+if ! systemctl --user is-active --quiet codex-routing-tunnel; then
+    systemd-run --user --unit=codex-routing-tunnel --property=Restart=on-failure -- \
+      /usr/bin/ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+      -R 127.0.0.1:39424:127.0.0.1:39424 -L 127.0.0.1:39422:127.0.0.1:39422 \
+      -L 127.0.0.1:39425:127.0.0.1:39425 -L 127.0.0.1:39426:127.0.0.1:39426 computer-b
+fi
+printf '%s\n' "Transfer this public key to Computer B: $state/admin.pub" "Computer A scratch path: $scratch"

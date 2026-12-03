@@ -1,0 +1,17 @@
+[Unit]
+Description=Chromium on the Codex Cua guest desktop
+Requires=cua-desktop.service
+After=cua-desktop.service
+StartLimitIntervalSec=0
+
+[Service]
+User=cua
+Group=cua
+Environment=HOME=/home/cua
+ExecStartPre=/usr/local/bin/desktop-env /usr/bin/xdotool getdisplaygeometry
+ExecStart=/usr/local/bin/desktop-env /opt/cua/bin/cua-chromium --no-first-run --no-default-browser-check --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir=/home/cua/.local/share/codex-routing-chromium about:blank
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

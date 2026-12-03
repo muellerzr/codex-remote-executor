@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Manage encrypted Chromium profile disks for the Computer B Cua guests."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+STATE = Path(__file__).resolve().parent
+DISKS = STATE / "browser-disks"
+SEEDS = DISKS / "seeds"
+WORKERS = DISKS / "workers"
+CURRENT = DISKS / "current"
+IMAGE = "local/codex-routing-qemu:bookworm"
+KEY = "secret,id=browser_key,file=/state/browser-disks/profile.key"
+
+
+def identifier(value):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", value):
+        raise argparse.ArgumentTypeError("use 1-80 letters, digits, hyphens or underscores")
+    return value
+
+
+def container_path(path):
+    return str(Path("/state") / path.relative_to(STATE))
+
+
+def image_options(path):
+    return f"driver=qcow2,file.driver=file,file.filename={container_path(path)},encrypt.format=luks,encrypt.key-secret=browser_key"
+
+
+def qemu(*arguments):
+    subprocess.run(
+        ["docker", "run", "--rm", "--user", f"{os.getuid()}:{os.getgid()}",
+         "--mount", f"type=bind,src={STATE},dst=/state", "--workdir", "/state",
+         IMAGE, *arguments],
+        check=True,
+    )
+
+
+def publish(path):
+    with tempfile.TemporaryDirectory(dir=DISKS) as tmp:
+        link = Path(tmp) / "current"
+        link.symlink_to(Path("seeds") / path.name)
+        os.replace(link, CURRENT)
+
+
+def seal(source, seed_name, select=False):
+    if not source.is_file():
+        raise SystemExit(f"Source image missing: {source}")
+    path = SEEDS / f"{seed_name}.qcow2"
+    if path.exists():
+        raise SystemExit(f"Seed already exists: {path}")
+    with tempfile.TemporaryDirectory(dir=SEEDS) as tmp:
+        staging = Path(tmp) / path.name
+        qemu("qemu-img", "convert", "--object", KEY, "--image-opts",
+             "-O", "qcow2", "-o", "encrypt.format=luks,encrypt.key-secret=browser_key",
+             image_options(source), container_path(staging))
+        qemu("qemu-img", "check", "--object", KEY, "--image-opts", image_options(staging))
+        staging.chmod(0o400)
+        os.replace(staging, path)
+    if select:
+        publish(path)
+    print(path)
+
+
+def load_seed(seed_name):
+    path = SEEDS / f"{seed_name}.qcow2" if seed_name else CURRENT.resolve()
+    if path.parent != SEEDS or not path.is_file():
+        raise SystemExit("No enrolled seed is selected")
+    return path
+
+
+def worker_directory(chat_id):
+    return WORKERS / chat_id
+
+
+def pinned_seed(directory):
+    value = (directory / "seed").read_text().strip()
+    return load_seed(identifier(value))
+
+
+def new_worker(chat_id, seed_name):
+    directory = worker_directory(chat_id)
+    if directory.exists():
+        print(f"{directory / 'profile.qcow2'} (existing, seed {pinned_seed(directory).stem})")
+        return
+    seed = load_seed(seed_name)
+    with tempfile.TemporaryDirectory(dir=WORKERS) as tmp:
+        staging = Path(tmp) / chat_id
+        staging.mkdir(mode=0o700)
+        disk = staging / "profile.qcow2"
+        qemu("qemu-img", "create", "-u", "--object", KEY, "-f", "qcow2",
+             "-o", "encrypt.format=luks,encrypt.key-secret=browser_key",
+             "-b", container_path(seed), "-F", "qcow2", container_path(disk), "8G")
+        disk.chmod(0o600)
+        (staging / "seed").write_text(seed.stem + "\n")
+        os.replace(staging, directory)
+    print(directory / "profile.qcow2")
+
+
+def disk_node(path):
+    return {
+        "driver": "qcow2",
+        "file": {"driver": "file", "filename": container_path(path)},
+        "encrypt": {"format": "luks", "key-secret": "browser_key"},
+    }
+
+
+def worker_node(chat_id):
+    directory = worker_directory(chat_id)
+    disk = directory / "profile.qcow2"
+    if not disk.is_file():
+        raise SystemExit(f"Browser disk missing for {chat_id}")
+    seed = disk_node(pinned_seed(directory))
+    seed["read-only"] = True
+    node = disk_node(disk)
+    node.update({"node-name": "browser_profile", "backing": seed})
+    return node
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    capture = commands.add_parser("seal-enrollment", help="publish the powered-off signed-in enrollment disk")
+    capture.add_argument("generation", type=identifier)
+    test = commands.add_parser("seal-test", help="seal a synthetic test disk, without selecting it")
+    test.add_argument("generation", type=identifier)
+    provision = commands.add_parser("new", help="create or reuse a chat's private writable browser disk")
+    provision.add_argument("chat_id", type=identifier)
+    provision.add_argument("--seed", type=identifier)
+    qemu_args = commands.add_parser("qemu-args", help="emit the browser disk QEMU argv as JSON")
+    qemu_args.add_argument("chat_id", type=identifier)
+    args = parser.parse_args()
+    os.umask(0o077)
+    SEEDS.mkdir(exist_ok=True)
+    WORKERS.mkdir(exist_ok=True)
+    with (DISKS / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.command == "seal-enrollment":
+            seal(DISKS / "enrollment.qcow2", args.generation, select=True)
+        elif args.command == "seal-test":
+            seal(DISKS / "test-source.qcow2", args.generation)
+        elif args.command == "new":
+            new_worker(args.chat_id, args.seed)
+        elif args.command == "qemu-args":
+            print(json.dumps([
+                "-object", KEY, "-blockdev", json.dumps(worker_node(args.chat_id)),
+                "-device", "virtio-blk-pci,drive=browser_profile,serial=CODEx-BROWSER",
+            ]))
+
+
+if __name__ == "__main__":
+    main()
