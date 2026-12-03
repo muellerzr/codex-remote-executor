@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Register this Computer A with an already-enrolled Computer B.
+set -euo pipefail
+repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+state="$HOME/.local/state/codex-vm-routing"
+scratch="$HOME/codex-vm-routing-scratch"
+computer_a_ip=${1:?usage: register COMPUTER_A_PRIVATE_IPV4 COMPUTER_B_PRIVATE_IPV4}
+computer_b_ip=${2:?usage: register COMPUTER_A_PRIVATE_IPV4 COMPUTER_B_PRIVATE_IPV4}
+[[ $(id -u):$(id -g) == 1000:1000 ]]
+[[ "$scratch" =~ ^/[A-Za-z0-9_/-]+$ ]]
+python3 - "$computer_a_ip" "$computer_b_ip" <<'PY'
+from ipaddress import IPv4Address, IPv4Network
+import sys
+
+for value in sys.argv[1:]:
+    address = IPv4Address(value)
+    if not (address.is_private or address in IPv4Network("100.64.0.0/10")):
+        raise SystemExit("Use a private or Tailscale address for each computer.")
+PY
+ssh -T -o BatchMode=yes computer-b 'test -f ~/.local/state/codex-vm-routing/browser-disks/current' </dev/null
+umask 077
+install -d -m 700 "$state" "$scratch"
+tenant=$(sha256sum /etc/machine-id | cut -c1-16)
+printf '%s\n' "$tenant" > "$state/desktop-computer-id"
+install -m 700 "$repo/computer-a/desktop/prepare-worker" "$state/desktop-prepare-worker"
+for key in desktop-admin desktop-scratch-sftp desktop-sftp-host; do
+    if [[ ! -e "$state/$key" ]]; then ssh-keygen -q -t ed25519 -N '' -f "$state/$key"; fi
+done
+sed -e 's/39424/39434/' -e "s/^ListenAddress .*/ListenAddress $computer_a_ip/" \
+  -e "s/^AllowUsers .*/AllowUsers codex-share@$computer_b_ip/" \
+  -e 's@/config/sftp-host@/config/desktop-sftp-host@' \
+  -e 's@/config/scratch-sftp.pub@/config/desktop-scratch-sftp.pub@' \
+  "$repo/computer-a/config/scratch-sshd.conf" > "$state/desktop-sshd_config"
+if ! docker inspect codex-desktop-sftp >/dev/null 2>&1; then
+    docker build -t local/codex-routing-sftp:bookworm -f "$repo/computer-a/config/Dockerfile.sftp" "$repo/computer-a/config"
+    docker run -d --name codex-desktop-sftp --network host --read-only --restart unless-stopped \
+      --tmpfs /run/sshd:rw,nosuid,nodev,noexec,mode=0755 \
+      --mount "type=bind,src=$state/desktop-sshd_config,dst=/config/desktop-sshd_config,readonly" \
+      --mount "type=bind,src=$state/desktop-sftp-host,dst=/config/desktop-sftp-host,readonly" \
+      --mount "type=bind,src=$state/desktop-scratch-sftp.pub,dst=/config/desktop-scratch-sftp.pub,readonly" \
+      --mount "type=bind,src=$scratch,dst=/srv/share/scratch" \
+      local/codex-routing-sftp:bookworm /usr/sbin/sshd -D -e -f /config/sshd_config >/dev/null
+else
+    docker start codex-desktop-sftp >/dev/null
+fi
+scp -q "$repo/computer-b/bin/start-desktop-worker" computer-b:.local/state/codex-vm-routing/start-desktop-worker
+ssh -T -o BatchMode=yes computer-b "install -d -m 700 ~/.local/state/codex-vm-routing/desktop-tenants/$tenant" </dev/null
+python3 - "$repo" "$state" "$tenant" "$computer_a_ip" <<'PY' |
+import base64
+import json
+from pathlib import Path
+import sys
+
+repo, state = map(Path, sys.argv[1:3])
+tenant, address = sys.argv[3:]
+scratch = str(Path.home() / "codex-vm-routing-scratch")
+admin_key = (state / "desktop-admin.pub").read_text().strip()
+server_key = " ".join((state / "desktop-sftp-host.pub").read_text().split()[:2])
+unit_path = repo / "guest/systemd/codex-routing-scratch.service"
+unit = unit_path.read_text().replace("@COMPUTER_A_SCRATCH@", scratch).replace("-p 39424", "-p 39434").replace("10.0.2.2", address)
+
+def encoded(path, data, mode="0600", owner="cua:cua", defer=False):
+    if isinstance(data, str):
+        data = data.encode()
+    return dict(path=path, permissions=mode, owner=owner, defer=defer, encoding="b64",
+                content=base64.b64encode(data).decode())
+
+poll = (
+    f"for i in {{1..25}}; do if runuser -u cua -- mountpoint -q {scratch}; then "
+    "systemctl restart codex-routing-executor && install -d -m 755 /etc/codex-remote-executor"
+    f" && touch /etc/codex-remote-executor/{tenant}; exit; fi; sleep 1; done; exit 1"
+)
+config = {
+    "manage_etc_hosts": True, "ssh_pwauth": False, "ssh_deletekeys": True,
+    "users": [{"name": "cua", "ssh_authorized_keys": [admin_key]}],
+    "write_files": [
+        encoded("/etc/systemd/system/codex-routing-scratch.service", unit, "0644", "root:root"),
+        encoded("/home/cua/.config/codex-vm-routing/scratch-sftp", (state / "desktop-scratch-sftp").read_bytes()),
+        encoded("/home/cua/.config/codex-vm-routing/guest-sftp-known-hosts", f"[{address}]:39434 {server_key}\n"),
+        encoded("/home/cua/.ssh/authorized_keys", admin_key + "\n", defer=True),
+    ],
+    "runcmd": [
+        ["systemctl", "stop", "codex-routing-executor", "codex-routing-scratch"],
+        ["systemctl", "daemon-reload"],
+        ["systemctl", "restart", "codex-routing-scratch"],
+        ["bash", "-c", poll],
+    ],
+}
+print("#cloud-config")
+print(json.dumps(config, indent=2))
+PY
+    ssh -T -o BatchMode=yes computer-b \
+      "umask 077; directory=\$HOME/.local/state/codex-vm-routing/desktop-tenants/$tenant; cat > \"\$directory/user-data.new\" && mv -T \"\$directory/user-data.new\" \"\$directory/user-data\""
+printf '%s\n' "Computer A registration is ready."

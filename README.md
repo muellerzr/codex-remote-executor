@@ -10,6 +10,7 @@ The current implementation is a single-Computer-A CLI pilot. It covers a native 
 ## Start here
 
 - [Install the CLI pilot](docs/setup.md)
+- [Install the ChatGPT SSH desktop pilot](docs/desktop-pilot.md)
 - [Architecture, verified results, and the next desktop test](docs/handoff.md)
 
 Once installed, run this on Computer A:

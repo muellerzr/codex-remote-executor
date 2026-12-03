@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+state="$HOME/.local/state/codex-vm-routing"
+tenant=$(cat "$state/desktop-computer-id")
+worker=${1:?worker ID required}
+[[ "$tenant" =~ ^[a-f0-9]{16}$ && "$worker" =~ ^a-$tenant-[a-f0-9]{24}$ ]]
+umask 077
+serial=".local/state/codex-vm-routing/browser-disks/workers/$worker/serial.log"
+install -d -m 700 "$state/desktop-workers/$worker"
+worker_state="$state/desktop-workers/$worker"
+exec 9>"$worker_state/prepare.lock"
+flock 9
+started=$(ssh -T -o BatchMode=yes computer-b \
+    "\$HOME/.local/state/codex-vm-routing/start-desktop-worker $tenant $worker" </dev/null)
+port=$(sed -n 's/^PORT_BASE=//p' <<< "$started")
+[[ "$port" =~ ^[0-9]{4,5}$ ]]
+ssh_guest() {
+    ssh -T -p "$port" -o BatchMode=yes -o ConnectTimeout=3 \
+        -o StrictHostKeyChecking=yes -o HostKeyAlias="$worker" -o UserKnownHostsFile="$worker_state/known_hosts" \
+        -o IdentityFile="$state/desktop-admin" -o IdentitiesOnly=yes \
+        -o "ProxyCommand=ssh -T -o BatchMode=yes -W 127.0.0.1:$port computer-b" cua@127.0.0.1 "$@"
+}
+ready=false
+for ((i=0; i<40; i++)); do
+    if [[ ! -s "$worker_state/known_hosts" ]]; then
+        key=$(ssh -T -o BatchMode=yes computer-b \
+            "awk '/^ssh-ed25519 / {print \$1,\$2; exit}' \$HOME/$serial 2>/dev/null" </dev/null || true)
+        if [[ "$key" == 'ssh-ed25519 '* ]]; then
+            printf '%s %s\n' "$worker" "$key" > "$worker_state/known_hosts"
+        fi
+    fi
+    if [[ -s "$worker_state/known_hosts" ]] && ssh_guest \
+        "test -e /etc/codex-remote-executor/$tenant && systemctl is-active --quiet codex-routing-executor && curl -fsS --max-time 2 http://127.0.0.1:9222/json/version >/dev/null" \
+        </dev/null 2>/dev/null; then
+        ready=true
+        break
+    fi
+    sleep 1
+done
+if ! "$ready"; then
+    echo "Computer B worker $worker did not mount this Computer A's scratch directory and start its tools." >&2
+    exit 1
+fi
+target=$((port+1))
+socket="$state/d-${worker##*-}.sock"
+if ssh -S "$socket" -O check computer-b >/dev/null 2>&1 && [[ -f "$worker_state/local-port" ]]; then
+    local_port=$(cat "$worker_state/local-port")
+else
+    if ssh -S "$socket" -O check computer-b >/dev/null 2>&1; then ssh -S "$socket" -O exit computer-b >/dev/null; fi
+    for attempt in 1 2 3; do
+        local_port=$(python3 -c 'import socket
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    print(listener.getsockname()[1])')
+        if ssh -fNT -M -S "$socket" -o BatchMode=yes -o ExitOnForwardFailure=yes \
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+            -L "127.0.0.1:$local_port:127.0.0.1:$target" computer-b </dev/null >/dev/null 9>&-; then
+            printf '%s\n' "$local_port" > "$worker_state/local-port"
+            break
+        fi
+        [[ "$attempt" -lt 3 ]] || exit 1
+    done
+fi
+[[ "$local_port" =~ ^[0-9]{4,5}$ ]]
+printf 'ws://127.0.0.1:%s\n' "$local_port"

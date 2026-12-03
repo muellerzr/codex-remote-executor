@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Use a registered Computer A's cloud-init config to specialize a worker.
+set -euo pipefail
+state=$(cd -- "$(dirname -- "$0")" && pwd)
+tenant=${1:?usage: start-desktop-worker COMPUTER_A_ID WORKER_ID}
+worker=${2:?usage: start-desktop-worker COMPUTER_A_ID WORKER_ID}
+[[ "$tenant" =~ ^[a-f0-9]{16}$ ]]
+[[ "$worker" =~ ^a-$tenant-[a-f0-9]{24}$ ]]
+umask 077
+registry="$state/desktop-tenants/$tenant"
+directory="$state/browser-disks/workers/$worker"
+test -f "$registry/user-data"
+(
+  flock 9
+  "$state/browser-profile" new "$worker" >&2
+  if [[ ! -e "$directory/cloud-init.img" ]]; then
+    printf 'instance-id: %s\nlocal-hostname: %s\n' "$worker" "$worker" > "$directory/meta-data"
+    relative="browser-disks/workers/$worker"
+    docker run --rm --user "$(id -u):$(id -g)" -v "$state:/state" -w /state \
+      local/codex-routing-qemu:bookworm cloud-localds "$relative/cloud-init.img.tmp" \
+      "desktop-tenants/$tenant/user-data" "$relative/meta-data"
+    mv -T -- "$directory/cloud-init.img.tmp" "$directory/cloud-init.img"
+  fi
+) 9>"$registry/worker-start.lock"
+exec "$state/start-signed-in-worker" "$worker"

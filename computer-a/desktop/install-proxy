@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+state="$HOME/.local/state/codex-vm-routing"
+bin="$HOME/.local/bin"
+test -s "$state/desktop-computer-id"
+test -x "$state/desktop-prepare-worker"
+test -S "$HOME/.codex/app-server-control/app-server-control.sock"
+
+umask 077
+if [[ ! -x "$state/desktop-venv/bin/python" ]]; then
+    python3 -m venv "$state/desktop-venv"
+fi
+"$state/desktop-venv/bin/pip" install --disable-pip-version-check -r "$here/requirements.txt"
+install -m 700 "$here/proxy.py" "$state/desktop-proxy.py"
+
+if [[ ! -e "$bin/codex.remote-executor-original" ]]; then
+    [[ -L "$bin/codex" ]] || {
+        echo "Expected the stock Codex symlink at $bin/codex." >&2; exit 1;
+    }
+    target=$(readlink "$bin/codex")
+    ln -s "$target" "$bin/codex.remote-executor-original"
+fi
+staged=$(mktemp "$bin/.codex-remote-executor.XXXXXX")
+trap 'rm -f -- "$staged"' EXIT
+cat > "$staged" <<'SHIM'
+#!/usr/bin/env bash
+set -euo pipefail
+stock="$HOME/.local/bin/codex.remote-executor-original"
+state="$HOME/.local/state/codex-vm-routing"
+if [[ $# -eq 2 && "$1" == app-server && "$2" == proxy ]]; then
+    exec "$state/desktop-venv/bin/python" "$state/desktop-proxy.py"
+fi
+exec "$stock" "$@"
+SHIM
+chmod 755 "$staged"
+mv -T -- "$staged" "$bin/codex"
+"$bin/codex" --version
