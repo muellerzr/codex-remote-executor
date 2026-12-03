@@ -15,6 +15,8 @@ Registration starts an SFTP service with per-Computer-A keys and a chroot limite
 
 The installer wraps the stock `codex app-server proxy` command on Computer A. The wrapper speaks WebSocket over the SSH byte stream and forwards messages to the existing App Server Unix socket. Other Codex commands delegate to the original binary. The pilot expects the Codex binary and control socket at the stock standalone paths. Reconnect Computer A in ChatGPT so that the app opens a new SSH proxy process.
 
+Opening a new chat can reuse an SSH proxy that was already running at install time. If an ordinary hostname test returns Computer A, compare the running proxy's start time to the wrapper's install time. The new proxy is a Python process running `desktop-proxy.py`. Close the verified stale stock proxy once the connection has no other work in progress, then confirm the desktop opens the new proxy. Keep the shared Codex App Server running.
+
 ## Try a new chat
 
 1. Send “Run hostname with your native shell.”
